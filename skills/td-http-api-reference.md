@@ -16,7 +16,7 @@ and Error contract live in the core skill.
 **Fastest path — drop in the packaged component:** `src/TdHttpApi.tox` is a self-contained, drop-in COMP wrapping the Web Server DAT + an embedded copy of the callback code, plus a `readMe` and file-synced copies of the skill docs. Drag it into any project (or `op('/project1').loadTox(...)`), and it starts serving on the first free port from 3031 (3031–3040; see Ports below) — no wiring needed. It has a `readMe` DAT inside with getting-started notes. In the packaged tox the docs, prompt, dashboard and route code are embedded copies; in the dev project (`td-http-api.toe`) they're file-synced to `src/` and `skills/`.
 
 **Manual setup** (or to keep the live-edit/hot-reload workflow in this project):
-1. **Text DAT for the callback code** — create a Text DAT (e.g. `Td_http_api`), sync its file to `src/td_http_api.py`.
+1. **Text DAT for the callback code** — create a Text DAT (e.g. `Td_http_api`), sync its file to `src/td_http_api.py`. Beside it, add one Text DAT per `src/bridge_*.py`, named after the file and synced to it; the route code imports them.
 2. **Web Server DAT** — add one, set its **Callbacks DAT** parameter to the `Td_http_api` Text DAT, pick a **Port** (dev convention in this project: `3031`), turn **Active** on.
 3. **Verify**: `curl http://127.0.0.1:3031/network` should return JSON.
     Note: Use `127.0.0.1` instead of `localhost` to avoid potential DNS/IPv6 resolution delays.
@@ -128,8 +128,8 @@ The `#how` / `#routes` hashes open a tab. Headless Chrome won't go narrower than
 run across frames with `run()`, so TD never blocks. Poll `/job?id=…` after `waitSeconds`.
 - Snapshot images: `/job?id=…&frame=i`.
 - CHOP data: `result.channels`.
-- Job state lives in module memory, so **editing `td_http_api.py` (which reloads the module) drops
-  running jobs** (`job_not_found`).
+- Jobs live in the `bridge_state` module, so they survive edits to the other route code. Editing
+  `bridge_state.py` itself drops them (`job_not_found`).
 
 ### Picking up code changes
 
@@ -137,7 +137,7 @@ Two different reload mechanisms are in play, and mixing them up is the most comm
 
 | What changed | How it gets picked up |
 |---|---|
-| `td_http_api.py` itself | The Callbacks DAT's file-sync must refresh (usually automatic; if a brand-new route 404s right after editing, manually reload the Text DAT's file sync once) |
+| `td_http_api.py` or a `bridge_*.py` module | The DAT's file-sync picks it up, and every module that imports it reloads too. The file-sync must refresh (usually automatic; if a brand-new route 404s right after editing, manually reload the Text DAT's file sync once) |
 | Any other project Python module | `GET /reload` — uses the project's own `op.App.ReloadModules()` when it has one (haxlib), otherwise `importlib.reload()`s every imported module whose file is inside the project folder. Response says which (`via`). |
 
 `/reload` itself reloads `td_http_api.py` too (it's a normal file-based module from `config.ReloadModules()`'s point of view, in addition to being Callback-DAT content) — so the usual loop when iterating is: edit the file → `curl .../reload` → retest.
@@ -231,7 +231,7 @@ After the move pass, compare the original and current direct-child path sets, co
 ### Releasing and re-exporting the tox
 
 In the dev project (`td-http-api.toe`), every DAT in `/project1/TdHttpApi` is file-synced: the route
-code to `src/td_http_api.py`, the dashboard to `src/TdHttpApi_dashboard.html`, the README to
+code to `src/td_http_api.py` and `src/bridge_*.py`, the dashboard to `src/TdHttpApi_dashboard.html`, the README to
 `src/TdHttpApi_README.md`, and the docs and prompt to `skills/*.md`.
 
 - **Day to day**, saving the project (Ctrl+S) also saves the dev tox (`src/TdHttpApi.tox`), which
@@ -250,7 +250,7 @@ code to `src/td_http_api.py`, the dashboard to `src/TdHttpApi_dashboard.html`, t
   external tox path (value and expression) and the per-session pars (Active Port, Agent Prompt)
   cleared, and the dev-only Save Tox With Project toggle and its post-save hook removed. Then it
   restores them, so the release tox refers to none of this repo's files and never saves itself. `VERSION` at the top of
-  `td_http_api.py` is the only place the version lives.
+  `bridge_core.py` is the only place the version lives.
 - **To check a release**, `loadTox` it into a throwaway COMP (it takes the next free port), curl
   `/smoketest` and `/examples` on that port, then destroy it.
 

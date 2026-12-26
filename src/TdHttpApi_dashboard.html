@@ -175,7 +175,7 @@ pre { margin: 0; background: var(--panel-2); border-radius: 6px; padding: 10px; 
 			<div class="step"><div class="k">✨</div><h3>TouchDesigner</h3><p>The change happens on TD's main thread. Changed nodes flash amber so you can see them.</p></div>
 		</div>
 		<div class="cards">
-			<div class="card"><h3>Where it lives</h3><p>A Web Server DAT inside the <code>TdHttpApi</code> COMP. All route code is one Python file (<code>td_http_api.py</code>), embedded in the .tox, so it drops into any project.</p></div>
+			<div class="card"><h3>Where it lives</h3><p>A Web Server DAT inside the <code>TdHttpApi</code> COMP. The route code (<code>td_http_api.py</code> and its <code>bridge_*.py</code> modules) is embedded in the .tox, so it drops into any project.</p></div>
 			<div class="card"><h3>Looking</h3><ul><li><code>/network</code> structure, wires and references</li><li><code>/snapshot</code> any node as an image, <code>/sample</code> pixel numbers</li><li><code>/errors</code> with GLSL compile logs</li><li><code>/par</code>, <code>/opinfo</code> real parameter names</li></ul></div>
 			<div class="card"><h3>Changing</h3><ul><li><code>/build</code> many nodes, params and wires in one call</li><li><code>/par</code> one or many parameters</li><li><code>/dat?mode=edit</code> exact text edits</li><li><code>/run</code> any Python, as a last resort</li></ul></div>
 			<div class="card"><h3>Several apps</h3><p>Each TD app with this bridge takes the next free port from 3031 to 3040. The bar at the top shows the others it can find; give each one an <b>App Label</b> on the COMP.</p></div>

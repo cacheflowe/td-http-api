@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from release import find_bridge
+from release import ROOT, find_bridge
 
 SB = '/project1/_agent_sandbox'
 NOT_CALLED = {
@@ -152,6 +152,7 @@ def mask(value, key=None):
 				return mask(json.loads(value))
 			except ValueError:
 				pass
+		value = re.sub(r'(File "[^"]*/td_http_api"), line \d+', r'\1, line <n>', value)	# /run tracebacks
 		return re.sub(r'\b(snapshot|chop)-\d+-\d+', r'\1-<job>', value)
 	return value
 
@@ -189,7 +190,9 @@ def run_script(port, script):
 
 
 def record(args):
-	port, _ = find_bridge(args.port)
+	port, info = find_bridge(args.port)
+	if os.path.normcase(os.path.normpath(info.get('projectFolder', ''))) != os.path.normcase(os.path.normpath(ROOT)):
+		sys.exit(f"[compare_routes] port {port} is another project ({info.get('project')}); not touching it")
 	if run_script(port, f"print(op('{SB}') is not None)") == 'True':
 		sys.exit(f'[compare_routes] {SB} already exists; delete it first if nobody needs it')
 	routes = {r['uri'] for r in json.loads(send(port, 'GET', '/routes')[2])}

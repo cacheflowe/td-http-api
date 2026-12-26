@@ -2,7 +2,7 @@
 
 	python scripts/release.py prepare patch|minor|major|X.Y.Z
 		Refuses to run with uncommitted changes to tracked files: commit your work first. Then bump
-		VERSION in src/td_http_api.py, wait for TD to reload it, export the clean drop-in tox to
+		VERSION in src/bridge_core.py, wait for TD to reload it, export the clean drop-in tox to
 		build/TdHttpApi-vX.Y.Z.tox (+ build/TdHttpApi.tox), re-save the dev tox (src/TdHttpApi.tox),
 		render the COMP's viewer card (new version) to docs/screenshot.png for the README,
 		turn CHANGELOG.md's "## Unreleased" section into "## vX.Y.Z (date)" and write its text to
@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, 'src', 'td_http_api.py')
+SRC = os.path.join(ROOT, 'src', 'bridge_core.py')
 CHANGELOG = os.path.join(ROOT, 'CHANGELOG.md')
 BUILD = os.path.join(ROOT, 'build')
 VERSION_RE = re.compile(r"^VERSION = '(\d+)\.(\d+)\.(\d+)'", re.M)
@@ -116,7 +116,7 @@ def changelog_release(new, write=True):
 	return notes
 
 
-RELEASE_FILES = ('CHANGELOG.md', 'src/td_http_api.py', 'src/TdHttpApi.tox', 'docs/screenshot.png')	# what prepare changes
+RELEASE_FILES = ('CHANGELOG.md', 'src/bridge_core.py', 'src/TdHttpApi.tox', 'docs/screenshot.png')	# what prepare changes
 SCREENSHOT = os.path.join(ROOT, 'docs', 'screenshot.png')
 
 
@@ -159,7 +159,7 @@ def prepare(args):
 	deadline = time.time() + 20
 	while call(port, '/server-info').get('version') != new:
 		if time.time() > deadline:
-			fail(f'TD did not pick up VERSION {new} within 20 s (is src/td_http_api.py file-synced?)')
+			fail(f'TD did not pick up VERSION {new} within 20 s (is src/bridge_core.py file-synced?)')
 		time.sleep(0.5)
 
 	os.makedirs(BUILD, exist_ok=True)

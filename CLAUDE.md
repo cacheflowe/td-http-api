@@ -13,7 +13,10 @@ gitignored file that may not exist in your checkout.
 
 | Path | What |
 |---|---|
-| `src/td_http_api.py` | **All route code**, one self-contained module (no imports from other project files) |
+| `src/td_http_api.py` | The Callbacks DAT and most route code, being split into the modules below. It's large: find `_route_<name>` with a search and read only that part |
+| `src/bridge_state.py` | In-memory state (log, jobs, caches). Imports no other module, so it survives edits elsewhere |
+| `src/bridge_core.py` | Shared helpers: errors, params, finding ops, responses, jobs, and `VERSION` |
+| `src/bridge_help.py` | `/help` and `/opinfo` |
 | `src/TdHttpApi.tox` | The dev tox (file paths still set). Re-saved on every project save (Save Tox With Project), or with `/save-external-tox?path=/project1/TdHttpApi` |
 | `src/TdHttpApi_dashboard.html` | The `/ui` dashboard (vanilla JS, no external resources) |
 | `src/TdHttpApi_README.md` | The user-facing README embedded in the tox |
@@ -32,10 +35,15 @@ gitignored file that may not exist in your checkout.
 - **Edits to `src/td_http_api.py` go live immediately.** The callbacks DAT is file-synced, so the module
   reloads on save, including the server you're talking through.
   - Keep each edit syntactically valid.
-  - Run `python -m py_compile src/td_http_api.py`.
+  - Run `python scripts/check_modules.py`.
   - Define functions before anything at module level uses them. `_ROUTES` is built mid-file; later
     routes register with `_ROUTES[...] = ...`.
-  - A reload resets in-memory state: the activity log and background jobs.
+  - Editing any `src/bridge_*.py` works the same way: whatever imports it reloads too.
+  - Import a bridge module only at the top of a file, never inside a function (TD would resolve it from the
+    caller, possibly to another bridge's copy), and never in a circle: state, then core, then features, then main.
+  - New module: write `src/bridge_x.py`, call `op('/project1/TdHttpApi/td_http_api').module._ensure_module_dats(op('/project1/TdHttpApi'))`
+    through `/run` to give it a DAT, and only then import it.
+  - Editing `bridge_state.py` resets the activity log and background jobs; other edits don't.
 - **Never push route code through `/dat`** on the synced callbacks DAT. Edit the file.
 - **`/run` scripts**: write them to `tmp/` with the Write tool (shell heredocs mangle backslashes), POST with
   `curl --data-binary @tmp/x.py`, and delete them afterwards.

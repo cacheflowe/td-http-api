@@ -13,7 +13,7 @@ With `td-http-api.toe` open in TD, everything committed, and notes under **Unrel
 ```
 python scripts/release.py prepare patch       # bump, export build/TdHttpApi-vX.Y.Z.tox, roll the changelog
 # check build/TdHttpApi.tox in a sandbox COMP: /smoketest passes, /server-info shows the new version
-git commit -m "Release vX.Y.Z" -- CHANGELOG.md src/td_http_api.py src/TdHttpApi.tox docs/screenshot.png
+git commit -m "Release vX.Y.Z" -- CHANGELOG.md src/bridge_core.py src/TdHttpApi.tox docs/screenshot.png
 git push origin main
 python scripts/release.py publish             # tag, push the tag, create the GitHub release
 ```
@@ -40,7 +40,7 @@ The rest of the steps are the same. Details for each step are below.
 
 ## Version numbers
 
-`VERSION` at the top of `src/td_http_api.py` is the only place the version lives. It shows in
+`VERSION` at the top of `src/bridge_core.py` is the only place the version lives. It shows in
 `/server-info`, the MCP `serverInfo`, the COMP's read-only **Version** parameter, the release file
 name. `scripts/release.py` bumps it; don't edit it by hand.
 
@@ -78,7 +78,7 @@ down to the files `prepare` itself changes.
 
 It:
 1. Checks that `CHANGELOG.md` has notes under **Unreleased** (and stops if not).
-2. Writes the new `VERSION` into `src/td_http_api.py` and waits until the running bridge reports it
+2. Writes the new `VERSION` into `src/bridge_core.py` and waits until the running bridge reports it
    (TD reloads the file-synced module within a fraction of a second).
 3. Calls `POST /export-release`, which writes `build/TdHttpApi-vX.Y.Z.tox`, and copies it to
    `build/TdHttpApi.tox`.
@@ -109,7 +109,7 @@ free port), run the same checks there, then delete it.
 Commit only the files `prepare` changed (it warns if anything else changed while it ran):
 
 ```
-git commit -m "Release vX.Y.Z" -- CHANGELOG.md src/td_http_api.py src/TdHttpApi.tox docs/screenshot.png
+git commit -m "Release vX.Y.Z" -- CHANGELOG.md src/bridge_core.py src/TdHttpApi.tox docs/screenshot.png
 git push origin main
 ```
 

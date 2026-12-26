@@ -1,76 +1,40 @@
+"""The td-http-api bridge: an HTTP server inside a TouchDesigner COMP, run by a Web Server DAT.
+This is that DAT's Callbacks DAT. The bridge_*.py modules next to it are sibling DATs in the same
+COMP; import them only at the top of a file (scripts/check_modules.py says why)."""
+import base64
+import csv
 import fnmatch
 import glob
 import hashlib
+import html as _html
+import inspect
 import io
 import json
-import math
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
-import inspect
-import base64
-import csv
-import shutil
 
-# The bridge's release version: shown in /server-info, MCP serverInfo, the Version par, release file
-# names. scripts/release.py bumps it; edit it nowhere else.
-VERSION = '0.5.1'
+import bridge_state
+from bridge_core import (
+	BridgeError, MethodNotAllowedError, VERSION, _CACHE_FILES, _IMAGE_MIME_TYPES, _KNOWN_OP_FLAGS,
+	_LAYOUT_MODES, _add_to_response, _body_json, _body_text, _bool_param, _bounds_of, _cache_dir,
+	_cache_root, _coerce_par_value, _comp_label, _comp_par, _describe_par, _fail_job, _finish_job,
+	_first_param, _get_current_network, _get_network_editor_pane, _get_par, _header, _job_status,
+	_layout_mode, _new_job, _node_summary, _nodes_in_comp, _offline_help_root, _ok_json, _ok_json_sorted,
+	_ok_text, _op_error_state, _overlapping_pairs, _par_help_path, _par_json_value, _rects_overlap,
+	_require_write_method, _resolve_comp, _resolve_inputs, _resolve_op, _short, _snippets_loader_path,
+	_suggest, _touch, _touched_ops,
+)
+from bridge_help import _all_op_types, _route_help, _route_opinfo
+from bridge_state import _CONTEXT_CACHE, _JOBS, _JOB_TTL, _LOG_EPOCH, _REQUEST_LOG, _REQUEST_LOG_MAX, _TOUCHED
+
 
 # ---------------------------------------------------------------------------
-# Network description (self-contained - no td_util dependency, so this file
-# can be dropped into any project as a single Callbacks DAT).
+# Network description
 # ---------------------------------------------------------------------------
-
-def _get_current_network():
-	"""Return the COMP currently displayed in a Network Editor pane (prefers the active pane), falling back to project root."""
-	current = ui.panes.current
-	if current is not None and current.type.name == 'NETWORKEDITOR':
-		return current.owner
-	for p in ui.panes:
-		if p.type.name == 'NETWORKEDITOR':
-			return p.owner
-	return op('/')
-
-
-def _get_network_editor_pane():
-	"""Return the NetworkEditor pane object itself (not its owner) - prefers the active pane."""
-	current = ui.panes.current
-	if current is not None and current.type.name == 'NETWORKEDITOR':
-		return current
-	for p in ui.panes:
-		if p.type.name == 'NETWORKEDITOR':
-			return p
-	return None
-
-
-def _nodes_in_comp(comp):
-	return comp.findChildren(depth=1, includeUtility=True)
-
-
-def _par_json_value(par):
-	"""Serialize a parameter's evaluated value into something JSON-safe (OPs become their path)."""
-	if par.isOP:
-		vals = par.eval()
-		if vals is None:
-			return None
-		if isinstance(vals, list):
-			return [v.path for v in vals]
-		return vals.path
-	try:
-		return par.eval()
-	except Exception:
-		return str(par.val)
-
-
-def _describe_par(par):
-	"""JSON-safe snapshot of a single parameter's current state: name, mode, evaluated value, and expr if applicable."""
-	entry = {'name': par.name, 'mode': par.mode.name, 'value': _par_json_value(par)}
-	if par.mode.name == 'EXPRESSION':
-		entry['expr'] = par.expr
-	return entry
-
 
 def _get_customized_pars(target):
 	"""Return {parName: {mode, value, [expr]}} for params that differ from default, mirroring the params dialog's 'Show Custom Only' view."""
@@ -256,203 +220,6 @@ def diff_networks(before, after):
 	}
 
 
-# ---------------------------------------------------------------------------
-# HTTP request helpers
-# ---------------------------------------------------------------------------
-
-class MethodNotAllowedError(Exception):
-	pass
-
-
-class BridgeError(ValueError):
-	"""A 4xx with a stable machine-readable `code` and structured `details` (suggestions, valid
-	values, counts) so an agent can fix its call without another round trip. Plain ValueErrors
-	still work and become code 'bad_request'."""
-
-	def __init__(self, message, code='bad_request', status=400, **details):
-		super().__init__(message)
-		self.code = code
-		self.status = status
-		self.details = {k: v for k, v in details.items() if v is not None}
-
-
-def _suggest(name, candidates, n=5):
-	"""Closest matches for a mistyped name (case-insensitive), most likely first."""
-	import difflib
-	if not name:
-		return []
-	lowered = {}
-	for c in candidates:
-		lowered.setdefault(str(c).lower(), c)
-	hits = difflib.get_close_matches(str(name).lower(), list(lowered), n=n, cutoff=0.5)
-	prefix = [c for low, c in lowered.items() if low.startswith(str(name).lower()) and lowered[low] not in hits]
-	return [lowered[h] for h in hits] + prefix[:max(0, n - len(hits))]
-
-
-def _get_par(target, name):
-	"""target.par[name], or a BridgeError suggesting the nearest names (matching labels too, since
-	agents often guess from the UI label: 'Font Size X' -> fontsizex)."""
-	par = target.par[name] if name else None
-	if par is not None:
-		return par
-	pars = target.pars('*')
-	by_label = {p.label.lower().replace(' ', ''): p.name for p in pars}
-	label_hit = by_label.get(str(name).lower().replace(' ', '').replace('_', ''))
-	suggestions = ([label_hit] if label_hit else []) + _suggest(name, [p.name for p in pars])
-	raise BridgeError(
-		f"no parameter named '{name}' on '{target.path}' ({target.OPType})",
-		code='par_not_found', path=target.path, opType=target.OPType,
-		suggestions=list(dict.fromkeys(suggestions))[:5] or None,
-		hint="GET /pars?path=<op> lists every parameter name, label and menu.")
-
-
-def _first_param(pars, name, default=None):
-	"""pars values may arrive as a list (repeated query params) or a bare string; normalize to a single value."""
-	val = pars.get(name, default)
-	if isinstance(val, list):
-		return val[0] if val else default
-	return val
-
-
-def _bool_param(pars, name, default=False):
-	val = _first_param(pars, name)
-	if val is None:
-		return default
-	return val.lower() in ('1', 'true', 'yes')
-
-
-def _resolve_comp(pars):
-	path = _first_param(pars, 'path')
-	if not path:
-		return None  # let describe_network default to the currently open network
-	target = op(path)
-	if target is None:
-		raise ValueError(f"no operator found at path '{path}'")
-	return target
-
-
-def _resolve_op(path):
-	if not path:
-		raise ValueError("missing required 'path' query parameter")
-	target = op(path)
-	if target is None:
-		# Try to resolve utility nodes by looking up parent and finding child including utilities
-		parent_path = os.path.dirname(path).replace('\\', '/')
-		name = os.path.basename(path)
-		parent = op(parent_path) if parent_path else None
-		if parent is not None:
-			found = parent.findChildren(name=name, depth=1, includeUtility=True)
-			if found:
-				target = found[0]
-	if target is None:
-		_raise_op_not_found(path)
-	return target
-
-
-def _raise_op_not_found(path, what='operator'):
-	"""BridgeError for a bad path, suggesting siblings with similar names from the deepest
-	existing ancestor."""
-	path = str(path).rstrip('/')
-	parent_path, _, name = path.rpartition('/')
-	parent = op(parent_path or '/')
-	while parent is None and parent_path:
-		parent_path, _, name = parent_path.rpartition('/')
-		parent = op(parent_path or '/')
-	suggestions = None
-	if parent is not None and getattr(parent, 'isCOMP', False):
-		names = [c.name for c in parent.findChildren(depth=1, includeUtility=True)]
-		suggestions = [f"{parent.path.rstrip('/')}/{s}" for s in _suggest(name, names)] or None
-	raise BridgeError(f"no {what} found at path '{path}'", code='op_not_found', path=path,
-		suggestions=suggestions,
-		hint=None if suggestions else 'GET /network?path=<comp> lists what exists in a COMP.')
-
-
-def _menu_value(par, raw):
-	"""Validate a value for a strict menu par: a menu name, a label (case-insensitive) or an
-	index all work; anything else is a BridgeError listing the valid choices."""
-	names = list(par.menuNames)
-	if raw in names:
-		return raw
-	labels = list(par.menuLabels)
-	for n, l in zip(names, labels):
-		bare_label = re.sub(r'\s*\(.*?\)\s*$', '', l).lower()	# 'Simplex 3D (GPU)' also matches 'Simplex 3D'
-		if str(raw).lower() in (n.lower(), l.lower(), bare_label):
-			return n
-	if re.fullmatch(r'\d+', str(raw)) and int(raw) < len(names):
-		return names[int(raw)]
-	raise BridgeError(
-		f"'{raw}' is not a valid value for menu '{par.name}' on '{par.owner.path}'",
-		code='invalid_menu_value', path=par.owner.path, par=par.name,
-		validValues=names, validLabels=labels, suggestions=_suggest(raw, names + labels) or None)
-
-
-def _coerce_par_value(par, raw):
-	"""Convert a raw value (query-string text, or a JSON scalar from a batch body) into whatever
-	type the parameter actually expects. Strict menus are validated (StrMenu pars accept any
-	text, as in the UI)."""
-	if isinstance(raw, bool):
-		raw = 'true' if raw else 'false'
-	if par.isToggle:
-		return str(raw).lower() in ('1', 'true', 'yes', 'on')
-	if par.isMenu and par.style == 'Menu':
-		return _menu_value(par, str(raw))
-	try:
-		if par.isInt:
-			return int(float(raw))
-		if par.isFloat:
-			return float(raw)
-	except (TypeError, ValueError):
-		raise BridgeError(f"'{raw}' is not a number, but '{par.name}' on '{par.owner.path}' is a {par.style} par",
-			code='invalid_value', path=par.owner.path, par=par.name, style=par.style)
-	if par.isOP:
-		if raw in ('', None):
-			return None
-		target = par.owner.op(raw) or op(raw)
-		if target is None:
-			_raise_op_not_found(raw, what=f"operator (for OP par '{par.name}')")
-		return target
-	return raw
-
-
-def _resolve_inputs(raw):
-	if not raw:
-		return []
-	result = []
-	for p in raw.split(','):
-		p = p.strip()
-		if not p:
-			continue
-		target = op(p)
-		if target is None:
-			raise ValueError(f"no operator found at path '{p}' for input")
-		result.append(target)
-	return result
-
-
-def _node_summary(n):
-	return {
-		'path': n.path, 'name': n.name, 'opType': n.opType, 'family': n.family,
-		'nodeX': n.nodeX, 'nodeY': n.nodeY, 'nodeWidth': n.nodeWidth, 'nodeHeight': n.nodeHeight,
-		'viewer': n.viewer,
-	}
-
-
-def _op_error_state(n):
-	return {'path': n.path, 'name': n.name, 'opType': n.opType, 'errors': n.errors(), 'warnings': n.warnings()}
-
-
-_IMAGE_MIME_TYPES = {
-	'.png': 'image/png',
-	'.jpg': 'image/jpeg',
-	'.jpeg': 'image/jpeg',
-	'.bmp': 'image/bmp',
-	'.tif': 'image/tiff',
-	'.tiff': 'image/tiff',
-	'.exr': 'image/x-exr',
-	'.dds': 'image/vnd-ms-dds',
-}
-
-
 def _chop_data(chop, max_samples=100):
 	"""Most-recent max_samples samples of every channel in a CHOP, plus rate/count metadata."""
 	n = min(chop.numSamples, max_samples) if max_samples else chop.numSamples
@@ -478,21 +245,6 @@ def _snapshot_top(top, filetype='.png', quality=1.0):
 	return data, _IMAGE_MIME_TYPES[filetype]
 
 
-def _bounds_of(nodes):
-	"""Aggregate bounding box of a list of ops, in network-editor units. nodeX/nodeY anchor each
-	node's left/bottom corner (TD convention), so the box extends right/up by width/height."""
-	min_x = min(n.nodeX for n in nodes)
-	min_y = min(n.nodeY for n in nodes)
-	max_x = max(n.nodeX + n.nodeWidth for n in nodes)
-	max_y = max(n.nodeY + n.nodeHeight for n in nodes)
-	return {
-		'minX': min_x, 'minY': min_y, 'maxX': max_x, 'maxY': max_y,
-		'width': max_x - min_x, 'height': max_y - min_y,
-		'count': len(nodes),
-		'nodes': sorted(n.path for n in nodes),
-	}
-
-
 def _move_node(node, x, y):
 	"""Move an op and keep its docked ops (e.g. a rampTOP's keys table, a GLSL TOP's shader DATs)
 	at the same offset, as dragging it in the editor does."""
@@ -501,10 +253,6 @@ def _move_node(node, x, y):
 	for d in getattr(node, 'docked', None) or []:
 		d.nodeX += dx
 		d.nodeY += dy
-
-
-def _rects_overlap(x, y, w, h, n):
-	return not (x + w <= n.nodeX or n.nodeX + n.nodeWidth <= x or y + h <= n.nodeY or n.nodeY + n.nodeHeight <= y)
 
 
 def _create_annotation(parent, nodes, title='', body='', mode='networkbox', pad=40, title_height=30):
@@ -605,37 +353,13 @@ def _unstack(new_ops, gap=30):
 	return moved
 
 
-def _add_to_response(response, key, value):
-	"""Add a key to a JSON object response after the route wrote it."""
-	try:
-		data = json.loads(response.get('data') or 'null')
-	except ValueError:
-		return
-	if isinstance(data, dict):
-		data[key] = value
-		response['data'] = json.dumps(data, default=str)
-
-
-def _require_write_method(request, uri):
-	if request['method'] not in ('POST', 'PUT'):
-		raise MethodNotAllowedError(f"{uri} requires POST or PUT")
-
-
 # ---------------------------------------------------------------------------
-# Request logging - in-memory ring buffer, readable via GET /logs.
-# Resets on /reload (module-level state), which is fine for a debugging aid.
+# Request log, readable via GET /logs
 # ---------------------------------------------------------------------------
-
-_REQUEST_LOG = []
-_REQUEST_LOG_MAX = 300
-_LOG_EPOCH = time.time()	# changes when the module reloads, so the dashboard knows ids restarted
-_log_seq = 0
-
 
 def _log_request(entry):
-	global _log_seq
-	_log_seq += 1
-	entry['id'] = _log_seq
+	bridge_state._log_seq += 1
+	entry['id'] = bridge_state._log_seq
 	_REQUEST_LOG.append(entry)
 	del _REQUEST_LOG[:-_REQUEST_LOG_MAX]
 
@@ -705,25 +429,6 @@ def _record_call(request, response, uri, pars, elapsed_ms, meta=None, tool=None)
 # passed only where needed (health, run).
 # ---------------------------------------------------------------------------
 
-def _ok_json(response, data):
-	response['statusCode'] = 200
-	response['statusReason'] = 'OK'
-	response['content-type'] = 'application/json'
-	response['data'] = json.dumps(data, separators=(',', ':'))
-
-def _ok_json_sorted(response, data):
-	response['statusCode'] = 200
-	response['statusReason'] = 'OK'
-	response['content-type'] = 'application/json'
-	response['data'] = json.dumps(data, sort_keys=True, separators=(',', ':'))
-
-def _ok_text(response, text):
-	response['statusCode'] = 200
-	response['statusReason'] = 'OK'
-	response['content-type'] = 'text/plain'
-	response['data'] = text
-
-
 _COMPACT_STR = 120	# longest string value /network shows before cutting it
 
 
@@ -790,18 +495,6 @@ def _route_network(request, response, pars, **_):
 		order, _, cycle, _ = _topo_layers(names, [(w['from'], w['to']) for w in data['wires']])
 		data['graph'] = {'order': order, 'hasCycles': bool(cycle), 'cycleNodes': cycle}
 	_ok_json_sorted(response, data)
-
-
-def _overlapping_pairs(comp):
-	"""Pairs of sibling nodes whose tiles overlap in the editor (network boxes and docked ops
-	excluded -- they overlap by design)."""
-	nodes = [n for n in _nodes_in_comp(comp) if n.OPType != 'annotateCOMP' and not getattr(n, 'dock', None)]
-	pairs = []
-	for i, a in enumerate(nodes):
-		for b in nodes[i + 1:]:
-			if _rects_overlap(a.nodeX, a.nodeY, a.nodeWidth, a.nodeHeight, b):
-				pairs.append([a.path, b.path])
-	return pairs
 
 
 def _route_project(request, response, pars, **_):
@@ -1178,32 +871,6 @@ def _route_server_info(request, response, pars, webServerDAT, **_):
 	_ok_json(response, info)
 
 
-# ---------------------------------------------------------------------------
-# Local install + per-build cache. Anything derived from the user's TD install (the OP Snippets
-# catalog, later the /help docs index) is built on first use and cached per TD build under the
-# user's TD preferences folder -- never committed, never written into the user's project.
-# ---------------------------------------------------------------------------
-
-def _cache_dir():
-	return f'{_cache_root()}/{app.build}'
-
-
-def _cache_root():
-	return f'{app.preferencesFolder}/TdHttpApi/cache'.replace('\\', '/')
-
-
-# What each per-build cache file is, for /cache (and the skill's "The per-machine cache" section).
-_CACHE_FILES = {
-	'op_snippets_catalog.tsv': ('OP Snippets catalog behind /examples: one row per official example network '
-		'(relpath, family, optype, label, topic, text), copied from the install\'s OPSnippetsOnDemand.tox. '
-		'Built on the first /examples call on this TD build (~2 s).'),
-	'help_index.json.gz': ('Search index behind /help: every offline help page as text sections (gzip, one '
-		'JSON line per page). Built after the first /help call on this TD build (~40 s, a slice per frame); '
-		'loaded on the first /help call of each later session (~2 s).'),
-	'help_index.json.gz.tmp': 'The /help index while it is being built; renamed to help_index.json.gz when done.',
-}
-
-
 def _route_cache(request, response, pars, **_):
 	"""The bridge's per-machine cache (OP Snippets catalog, docs index), one folder per TD build under
 	the user's TD preferences folder. GET lists it; POST clear=true deletes this build's folder
@@ -1219,8 +886,7 @@ def _route_cache(request, response, pars, **_):
 			if os.path.isdir(t) and os.path.dirname(t) == root:	# never delete outside the cache root
 				shutil.rmtree(t)
 				removed.append(t)
-		global _SNIPPETS
-		_SNIPPETS = None
+		bridge_state._SNIPPETS = None
 		state = getattr(sys, '_tdapi_help_state', None)
 		if state is not None and state['status'] not in ('building', 'loading'):
 			del sys._tdapi_help_state
@@ -1236,19 +902,6 @@ def _route_cache(request, response, pars, **_):
 				builds.append({'build': d, 'current': d == str(app.build), 'files': files,
 					'bytes': sum(f['bytes'] for f in files)})
 	_ok_json(response, {'root': root, 'currentBuild': app.build, 'builds': builds})
-
-
-def _snippets_loader_path():
-	return f'{app.samplesFolder}/Learn/OPSnippets/OPSnippetsOnDemand.tox'.replace('\\', '/')
-
-
-def _offline_help_root():
-	return f'{app.samplesFolder}/Learn/OfflineHelp/https.docs.derivative.ca'.replace('\\', '/')
-
-
-def _par_help_path():
-	config = getattr(app, 'configFolder', None) or os.path.join(app.installFolder, 'Config')
-	return os.path.join(config, 'TDParameterHelp.json').replace('\\', '/')
 
 
 def _environment():
@@ -1533,7 +1186,6 @@ _CONTEXT_MAX_BYTES = 256 * 1024
 _CONTEXT_FUZZY_DEPTH = 3
 _CONTEXT_DAT_NAME = re.compile(r'^(readme|agents?|claude|skill|agent_?notes?|ai_?notes?|notes_?(for_)?agents?)(\d+|_.*)?$', re.I)
 _CONTEXT_DAT_TAGS = {'agentdoc', 'agent-doc', 'agent_doc', 'agentdocs'}
-_CONTEXT_CACHE = {}	# 'files' -> (time, roots, docs): rescans at most every few seconds
 
 
 def _context_roots():
@@ -1738,14 +1390,6 @@ def context_summary(bridge, limit=25):
 	return '\n'.join(lines)
 
 
-def _short(text, n):
-	"""text cut at a word boundary within n characters, with an ellipsis when it was cut."""
-	text = ' '.join(str(text).split())
-	if len(text) <= n:
-		return text
-	return text[:n].rsplit(' ', 1)[0].rstrip(' ,;:-') + '...'
-
-
 def _route_context(request, response, pars, webServerDAT, **_):
 	"""This project's own agent docs: instruction files, skills, rules and prompts in every common
 	harness's layout (AGENTS.md, CLAUDE.md, .claude/skills, .cursor/rules, .github/copilot-
@@ -1796,7 +1440,6 @@ def _route_context(request, response, pars, webServerDAT, **_):
 # ---------------------------------------------------------------------------
 
 _SNIPPET_COLUMNS = ('relpath', 'family', 'optype', 'label', 'topic', 'text')
-_SNIPPETS = None	# {'build', 'header', 'records'}
 
 
 def _snippets_cache_path():
@@ -1834,9 +1477,8 @@ def _build_snippets_catalog():
 
 def _snippets_catalog(rebuild=False):
 	"""(header, records, source) for the OP Snippets catalog; source is memory, cache or built."""
-	global _SNIPPETS
-	if not rebuild and _SNIPPETS is not None and _SNIPPETS['build'] == app.build:
-		return _SNIPPETS['header'], _SNIPPETS['records'], 'memory'
+	if not rebuild and bridge_state._SNIPPETS is not None and bridge_state._SNIPPETS['build'] == app.build:
+		return bridge_state._SNIPPETS['header'], bridge_state._SNIPPETS['records'], 'memory'
 	path = _snippets_cache_path()
 	if not rebuild and os.path.isfile(path):
 		with open(path, encoding='utf-8', newline='') as f:
@@ -1847,7 +1489,7 @@ def _snippets_catalog(rebuild=False):
 	else:
 		header, records = _build_snippets_catalog()
 		source = 'built'
-	_SNIPPETS = {'build': app.build, 'header': header, 'records': records}
+	bridge_state._SNIPPETS = {'build': app.build, 'header': header, 'records': records}
 	return header, records, source
 
 
@@ -1926,499 +1568,6 @@ def _route_examples_refresh(request, response, pars, **_):
 	_ok_json(response, result)
 
 
-# ---------------------------------------------------------------------------
-# /help: TouchDesigner's own offline docs (Samples/Learn/OfflineHelp, ~2,100 pages that ship with
-# every install and match its build). Reading a page parses that one file on demand. Search uses an
-# index built (or loaded from the per-build cache in _cache_dir()) on TD's main thread a few
-# milliseconds per frame via run(). NOT a Python thread: a background indexing thread deadlocked TD
-# (main thread and the worker both stuck, 0% CPU) on Nov 6, 2026. Index state lives on `sys` so a
-# module reload doesn't start a second build.
-# ---------------------------------------------------------------------------
-
-import difflib
-import gzip
-import html as _html
-from html.parser import HTMLParser
-
-_HELP_SKIP_TAGS = {'script', 'style', 'img', 'input', 'label', 'noscript'}
-_HELP_BLOCK_TAGS = {'p', 'div', 'blockquote', 'dd', 'dt', 'table', 'ul', 'ol', 'dl', 'center'}
-_HELP_VOID_TAGS = {'br', 'img', 'input', 'hr', 'meta', 'link', 'wbr'}
-_HELP_SECTION_CAP = 30000
-_HELP_URL = 'https://docs.derivative.ca/'
-_HELP_FRAME_BUDGET = 0.006	# seconds of main-thread indexing work per frame
-_HELP_INDEX_FORMAT = 1
-
-
-class _HelpHTML(HTMLParser):
-	"""MediaWiki page body -> [[level, heading, parts]] sections of compact Markdown-ish text."""
-
-	def __init__(self):
-		super().__init__(convert_charrefs=True)
-		self.sections = [[1, 'Summary', []]]
-		self.skip = 0	# depth inside skipped elements (toc, edit links, toggles, ...)
-		self.stack = []	# per open tag: True if it started a skipped element
-		self.heading = None	# [level, parts] while inside h1-h5
-		self.pre = 0
-		self.lists = 0
-
-	def _out(self, s):
-		(self.heading[1] if self.heading is not None else self.sections[-1][2]).append(s)
-
-	def handle_starttag(self, tag, attrs):
-		if tag in _HELP_VOID_TAGS:
-			if tag == 'br' and not self.skip:
-				self._out('\n')
-			return
-		a = dict(attrs)
-		cls = a.get('class') or ''
-		skipping = (tag in _HELP_SKIP_TAGS or a.get('id') == 'toc' or 'mw-editsection' in cls
-			or 'mw-customtoggle' in cls or 'printfooter' in cls or 'catlinks' in cls)
-		self.stack.append(skipping)
-		if skipping:
-			self.skip += 1
-			return
-		if self.skip:
-			return
-		if tag in ('h1', 'h2', 'h3', 'h4', 'h5'):
-			self.heading = [int(tag[1]), []]
-		elif tag == 'pre':
-			self.pre += 1
-			self._out('\n```\n')
-		elif tag == 'code' and not self.pre:
-			self._out('`')
-		elif tag in ('b', 'strong'):
-			self._out('**')
-		elif tag in ('ul', 'ol'):
-			self.lists += 1
-			self._out('\n')
-		elif tag == 'li':
-			self._out('\n' + '  ' * max(self.lists - 1, 0) + '- ')
-		elif tag == 'tr':
-			self._out('\n|')
-		elif tag in ('td', 'th'):
-			self._out(' ')
-		elif tag in _HELP_BLOCK_TAGS:
-			self._out('\n')
-
-	def handle_endtag(self, tag):
-		if tag in _HELP_VOID_TAGS or not self.stack:
-			return
-		if self.stack.pop():
-			self.skip -= 1
-			return
-		if self.skip:
-			return
-		if tag in ('h1', 'h2', 'h3', 'h4', 'h5') and self.heading is not None:
-			level, parts = self.heading
-			self.heading = None
-			title = ' '.join(''.join(parts).split()).strip('# ')
-			if title:
-				self.sections.append([level, title, []])
-		elif tag == 'pre':
-			self.pre -= 1
-			self._out('\n```\n')
-		elif tag == 'code' and not self.pre:
-			self._out('`')
-		elif tag in ('b', 'strong'):
-			self._out('**')
-		elif tag in ('ul', 'ol'):
-			self.lists -= 1
-			self._out('\n')
-		elif tag in ('td', 'th'):
-			self._out(' |')
-		elif tag in _HELP_BLOCK_TAGS:
-			self._out('\n')
-
-	def handle_data(self, data):
-		if not self.skip:
-			self._out(data if self.pre else re.sub(r'\s+', ' ', data))
-
-
-def _help_tidy(text):
-	out, in_code = [], False
-	for line in text.split('\n'):
-		if line.strip() == '```':
-			in_code = not in_code
-			out.append('```')
-			continue
-		if in_code:
-			out.append(line.rstrip())
-			continue
-		line = line.strip().replace('** **', ' ').replace('``', '')
-		if line not in ('-', '|', '**', '- **'):
-			out.append(line)
-	text = '\n'.join(out).replace(' -  - ', ' - ')
-	text = re.sub(r'\n{3,}', '\n\n', text)
-	text = re.sub(r'\n\n(?=\s*- )', '\n', text)	# MediaWiki wraps each <li> in its own <ul>
-	text = re.sub(r'```\n+```\n?', '', text)
-	return text.strip()
-
-
-def _help_parse_page(raw):
-	"""(title, [[level, heading, text]]) for one offline help page's HTML."""
-	m = re.search(r'<title>(.*?)</title>', raw, re.S)
-	title = _html.unescape(m.group(1)).replace(' - TouchDesigner Documentation', '').strip() if m else ''
-	start = raw.find('<div class="mw-parser-output">')
-	end = raw.find('class="printfooter"', start)
-	p = _HelpHTML()
-	p.feed(raw[start:end if end > 0 else None] if start >= 0 else raw)
-	p.close()
-	sections = []
-	for level, heading, parts in p.sections:
-		text = _help_tidy(''.join(parts))
-		if text or level > 1:
-			sections.append([level, heading, text])
-	return title, sections
-
-
-def _help_norm(s):
-	return re.sub(r'[^a-z0-9]', '', s.lower())
-
-
-def _help_names(root):
-	"""{normalized name: page name} for every page in the offline help folder (cached per root)."""
-	cache = getattr(sys, '_tdapi_help_names', None)
-	if cache is None or cache[0] != root:
-		names = {}
-		if os.path.isdir(root):
-			for f in os.listdir(root):
-				if f.endswith('.htm'):
-					names.setdefault(_help_norm(f[:-4]), f[:-4])
-		cache = (root, names)
-		sys._tdapi_help_names = cache
-	return cache[1]
-
-
-def _help_resolve(name, prefer_class=False):
-	"""Page name for a loose reference ('noiseTOP', 'Noise TOP', 'OP' -> 'OP_Class', 'td.OP'), or
-	raises BridgeError help_page_not_found with suggestions. prefer_class (the class= param) tries
-	'<name>_Class' first: the offline help has stub pages like OP.htm and COMP.htm that would win."""
-	names = _help_names(_offline_help_root())
-	raw = re.sub(r'^td\.', '', (name or '').strip())
-	key = _help_norm(raw.replace('.htm', ''))
-	for k in ((key + 'class', key) if prefer_class else (key, key + 'class')):
-		if k in names:
-			return names[k]
-	close = difflib.get_close_matches(key, list(names), n=6, cutoff=0.6)
-	raise BridgeError(f"no help page '{name}'", code='help_page_not_found', status=404,
-		suggestions=[names[k] for k in close] or None)
-
-
-def _help_state():
-	"""The shared index state for this TD build (survives module reloads)."""
-	state = getattr(sys, '_tdapi_help_state', None)
-	if state is None or state.get('build') != app.build:
-		state = {'build': app.build, 'status': 'idle', 'done': 0, 'total': 0, 'pages': None, 'error': None}
-		sys._tdapi_help_state = state
-	return state
-
-
-def _help_index_path():
-	return f'{_cache_dir()}/help_index.json.gz'
-
-
-def _help_start_index(rebuild=False):
-	"""Start loading (from the per-build cache) or building the search index, a slice per frame.
-	Idempotent: returns the shared state."""
-	state = _help_state()
-	if state['status'] in ('building', 'loading') or (state['status'] == 'ready' and not rebuild):
-		return state
-	root, cache = _offline_help_root(), _help_index_path()
-	if not os.path.isdir(root):
-		state.update(status='error', error=f'no offline help at {root}')
-		return state
-	state.update(done=0, total=0, pages={}, error=None, startedAt=time.time())
-	if not rebuild and os.path.isfile(cache):
-		try:
-			fh = gzip.open(cache, 'rt', encoding='utf-8')
-			header = json.loads(fh.readline())
-			if header.get('build') == state['build'] and header.get('format') == _HELP_INDEX_FORMAT:
-				state.update(status='loading', fh=fh, total=header.get('pages', 0))
-				run(_help_step, delayFrames=1)
-				return state
-			fh.close()
-		except (OSError, ValueError):
-			pass	# unreadable or stale cache: rebuild it
-	files = sorted(f for f in os.listdir(root) if f.endswith('.htm'))
-	os.makedirs(os.path.dirname(cache), exist_ok=True)
-	out = gzip.open(cache + '.tmp', 'wt', encoding='utf-8')
-	out.write(json.dumps({'build': state['build'], 'format': _HELP_INDEX_FORMAT, 'pages': len(files)}) + '\n')
-	state.update(status='building', files=files, root=root, out=out, total=len(files))
-	run(_help_step, delayFrames=1)
-	return state
-
-
-def _help_step():
-	"""One frame's slice of index loading/building (main thread, ~_HELP_FRAME_BUDGET), then reschedule."""
-	state = getattr(sys, '_tdapi_help_state', None)
-	if not state or state['status'] not in ('building', 'loading'):
-		return
-	deadline = time.perf_counter() + _HELP_FRAME_BUDGET
-	try:
-		if state['status'] == 'loading':
-			fh = state['fh']
-			while time.perf_counter() < deadline:
-				line = fh.readline()
-				if not line:
-					fh.close()
-					state.pop('fh', None)
-					state.update(status='ready', source='cache')
-					return
-				entry = json.loads(line)
-				state['pages'][entry['name']] = {'title': entry['title'], 'sections': entry['sections']}
-				state['done'] += 1
-		else:
-			files, out = state['files'], state['out']
-			while state['done'] < len(files) and time.perf_counter() < deadline:
-				f = files[state['done']]
-				state['done'] += 1
-				try:
-					with open(os.path.join(state['root'], f), encoding='utf-8-sig', errors='replace') as fh:
-						title, sections = _help_parse_page(fh.read())
-				except Exception:
-					continue	# one bad page shouldn't sink the index
-				state['pages'][f[:-4]] = {'title': title, 'sections': sections}
-				out.write(json.dumps({'name': f[:-4], 'title': title, 'sections': sections}) + '\n')
-			if state['done'] >= len(files):
-				out.close()
-				os.replace(_help_index_path() + '.tmp', _help_index_path())
-				for k in ('out', 'files', 'root'):
-					state.pop(k, None)
-				state.update(status='ready', source='built')
-				return
-	except Exception as e:
-		for k in ('fh', 'out'):
-			h = state.pop(k, None)
-			if h is not None:
-				try:
-					h.close()
-				except Exception:
-					pass
-		state.update(status='error', error=f'{type(e).__name__}: {e}')
-		return
-	run(_help_step, delayFrames=1)
-
-
-def _help_status(state=None):
-	state = state or _help_state()
-	out = {'status': state['status'], 'pages': len(_help_names(_offline_help_root())),
-		'indexed': state['done'], 'total': state['total'], 'cacheFile': _help_index_path()}
-	if state['status'] == 'building' and state['total']:
-		elapsed = time.time() - state.get('startedAt', time.time())
-		rate = state['done'] / elapsed if elapsed > 0 and state['done'] else 0
-		out['retryAfter'] = max(1, round((state['total'] - state['done']) / rate)) if rate else 10
-	if state.get('error'):
-		out['error'] = state['error']
-	return out
-
-
-def _help_snippet(text, terms, width=220):
-	low = text.lower()
-	hits = [low.find(t) for t in terms if low.find(t) >= 0]
-	at = min(hits) if hits else 0
-	start = max(0, at - width // 3)
-	snip = ' '.join(text[start:start + width].split())
-	return ('…' if start else '') + snip + ('…' if start + width < len(text) else '')
-
-
-def _help_stem(word):
-	"""Crude suffix strip so instancing/instance, callbacks/callback match each other."""
-	if len(word) > 4:
-		for suffix in ('ing', 'ed', 'es', 'e', 's'):
-			if word.endswith(suffix) and len(word) - len(suffix) >= 4:
-				return word[:-len(suffix)]
-	return word
-
-
-def _help_search(query, limit):
-	"""Rank pages for a query. Scoring: exact page-name match, then whole-word title matches, then how
-	many query terms a section covers and how often they start a word there. Results whose best
-	section is identical text (inherited class members repeated on every *_Class page) are collapsed."""
-	raw_terms = [t for t in re.findall(r'[a-z0-9_]+', query.lower()) if t]
-	terms = list(dict.fromkeys(_help_stem(t) for t in raw_terms))
-	qnorm = _help_norm(query)
-	names = _help_names(_offline_help_root())
-	state = _help_state()
-	results = []
-	if state['status'] == 'ready' and terms:
-		patterns = {t: re.compile(r'(?<![a-z0-9])' + re.escape(t)) for t in terms}
-		for name, page in state['pages'].items():
-			title_words = ({_help_stem(w) for w in re.findall(r'[a-z0-9]+', page['title'].lower())}
-				| {_help_stem(w) for w in name.lower().split('_')})
-			nnorm = _help_norm(name)
-			page_score = 1000 if nnorm in (qnorm, qnorm + 'class') else 0
-			title_hits = sum(t in title_words for t in terms)
-			page_score += 60 * title_hits
-			best = None
-			for idx, (level, heading, text) in enumerate(page['sections']):
-				low = text.lower()
-				head_low = heading.lower()
-				covered = 0
-				count = 0
-				for t in terms:
-					in_head = t in head_low
-					n = min(len(patterns[t].findall(low)), 8) if t in low else 0
-					if n or in_head or t in title_words:
-						covered += 1
-					count += n + 15 * in_head
-				if not covered:
-					continue
-				score = page_score + count + 40 * covered * covered // len(terms)
-				if best is None or score > best[0]:
-					best = (score, heading, text, idx)
-			if best is None and page_score:
-				best = (page_score, page['sections'][0][1] if page['sections'] else '', '', 0)
-			if best is not None:
-				section = _help_section_paths(page['sections'])[best[3]] if page['sections'] else best[1]
-				results.append({'page': name, 'title': page['title'], 'section': section, 'score': best[0],
-					'snippet': _help_snippet(best[2], terms)})
-		results.sort(key=lambda r: -r['score'])
-		seen = {}
-		collapsed = []
-		for r in results:
-			key = (r['section'], r['snippet'])
-			if key in seen and r['snippet']:
-				seen[key]['alsoIn'] = seen[key].get('alsoIn', 0) + 1
-				continue
-			seen[key] = r
-			collapsed.append(r)
-		results = collapsed
-	else:
-		# Index not ready: match page names only (instant).
-		for k, name in names.items():
-			if qnorm and (qnorm == k or qnorm + 'class' == k):
-				results.append({'page': name, 'score': 1000})
-			elif raw_terms and all(t in k for t in raw_terms):
-				results.append({'page': name, 'score': 100 - len(k)})
-		results.sort(key=lambda r: -r['score'])
-	return results[:limit]
-
-
-def _help_section_paths(sections):
-	"""'Parent/Child' path per (level, heading, text) section, so a heading repeated under different
-	parents (OP_Class has 'General' under both Members and Methods) can be addressed. Level-1 headings
-	(the page title / Summary) aren't used as parents."""
-	paths, chain = [], []
-	for lv, h, t in sections:
-		chain = [(l, n) for l, n in chain if l < lv]
-		paths.append('/'.join([n for l, n in chain if l >= 2] + [h]))
-		chain.append((lv, h))
-	return paths
-
-
-def _help_pick_sections(sections, paths, want):
-	"""Indexes of the sections a section= value selects: exact path, else exact heading, else
-	substring of the path, each extended with the deeper-level subsections that follow it.
-	An empty want selects everything."""
-	if not want:
-		return list(range(len(sections)))
-	lows = [p.lower() for p in paths]
-	heads = [h.lower() for lv, h, t in sections]
-	hits = [i for i, p in enumerate(lows) if p == want] or [i for i, h in enumerate(heads) if h == want] or \
-		[i for i, p in enumerate(lows) if want in p]
-	picked = []
-	for i in hits:
-		j = i + 1
-		while j < len(sections) and sections[j][0] > sections[i][0]:
-			j += 1
-		picked.extend(k for k in range(i, j) if k not in picked)
-	return picked
-
-
-def _help_page(name, prefer_class=False):
-	"""(page, title, sections) from the index when ready, else parsed from the file now."""
-	page = _help_resolve(name, prefer_class)
-	state = _help_state()
-	if state['status'] == 'ready' and page in state['pages']:
-		entry = state['pages'][page]
-		return page, entry['title'], entry['sections']
-	with open(os.path.join(_offline_help_root(), page + '.htm'), encoding='utf-8-sig', errors='replace') as f:
-		title, sections = _help_parse_page(f.read())
-	return page, title, sections
-
-
-def _help_par_entry(sections, par):
-	"""The paragraph documenting parameter `par` (its line plus any menu items under it)."""
-	needle = f'`{par.lower()}`'
-	for level, heading, text in sections:
-		if not heading.lower().startswith('parameters'):
-			continue
-		lines = text.split('\n')
-		for i, line in enumerate(lines):
-			if needle in line.lower() and not line.lstrip().startswith('- '):
-				out = [line]
-				for nxt in lines[i + 1:]:
-					if nxt.lstrip().startswith('- '):
-						out.append(nxt)
-					else:
-						break
-				return heading, '\n'.join(out)
-	return None, None
-
-
-def _route_help(request, response, pars, **_):
-	"""TouchDesigner docs from this install's offline help: q= searches, page= (or op=, class=)
-	reads a page (summary + section list), &section= one section, &par= one parameter, &full=true
-	everything. No args: status. POST reindex=true rebuilds the search index."""
-	root = _offline_help_root()
-	if not os.path.isdir(root):
-		raise BridgeError("TD's offline help isn't installed with this TD, so /help is unavailable",
-			code='help_unavailable', status=503, path=root)
-	if _bool_param(pars, 'reindex', False):
-		_require_write_method(request, '/help?reindex=true')
-		_ok_json(response, _help_status(_help_start_index(rebuild=True)))
-		return
-	query = _first_param(pars, 'q')
-	name = _first_param(pars, 'page') or _first_param(pars, 'op') or _first_param(pars, 'class')
-	if query:
-		state = _help_start_index()
-		limit = max(1, min(int(_first_param(pars, 'limit', '10')), 50))
-		result = {'query': query, 'results': _help_search(query, limit), 'index': _help_status(state)}
-		if state['status'] != 'ready':
-			result['note'] = ('the full-text index is still building, so these are page-name matches only; '
-				'retry after index.retryAfter seconds for full-text results')
-		_ok_json(response, result)
-		return
-	if not name:
-		state = _help_state()
-		_ok_json(response, {'root': root, 'index': _help_status(state), 'usage': [
-			'/help?q=feedback loop', '/help?page=Noise_TOP', '/help?op=noiseTOP&section=Parameters',
-			'/help?op=noiseTOP&par=period', '/help?class=OP&section=Methods/General', '/help?page=Noise_TOP&full=true']})
-		return
-	_help_start_index()	# warm the index for later searches
-	page, title, sections = _help_page(name, prefer_class=not _first_param(pars, 'page') and not _first_param(pars, 'op'))
-	paths = _help_section_paths(sections)
-	out ={'page': page, 'title': title, 'url': _HELP_URL + page,
-		'sections': [dict({'heading': h, 'level': lv, 'chars': len(t)}, **({'path': p} if p != h else {}))
-			for p, (lv, h, t) in zip(paths, sections)]}
-	par = _first_param(pars, 'par')
-	section = _first_param(pars, 'section')
-	if par:
-		heading, text = _help_par_entry(sections, par)
-		if text is None:
-			raise BridgeError(f"no parameter '{par}' documented on {page}", code='help_par_not_found', status=404,
-				page=page)
-		out.update(section=heading, text=text)
-	elif section or _bool_param(pars, 'full', False):
-		want = re.sub(r'\s*[/>]\s*', '/', (section or '').strip().lower())
-		picked = _help_pick_sections(sections, paths, want)
-		if not picked:
-			raise BridgeError(f"no section '{section}' on {page}", code='help_section_not_found', status=404,
-				validValues=paths, hint='a heading matches its subsections too; Parent/Child picks one nested heading')
-		text = '\n\n'.join(f'## {paths[i]}\n{sections[i][2]}' for i in picked if sections[i][2] or len(picked) == 1)
-		cap = _HELP_SECTION_CAP * (2 if not want else 1)
-		if len(text) > cap:
-			out['truncated'] = True
-			out['hint'] = 'narrow it down with section=<one heading> or par=<parameter name>'
-			text = text[:cap]
-		out['text'] = text
-	else:
-		summary = sections[0][2] if sections else ''
-		out['summary'] = summary[:3000]
-		out['hint'] = 'add section=<heading> (substring ok, e.g. Parameters), par=<name>, or full=true'
-	_ok_json(response, out)
-
-
 def _infer_methods(uri, fn, _seen=None):
 	"""Best-effort HTTP method(s) for a route, derived from the handler's compiled bytecode rather
 	than a hand-maintained table that can drift (or inspect.getsource(), which isn't reliable here --
@@ -2468,16 +1617,6 @@ def _route_routes(request, response, pars, **_):
 		summary = doc.splitlines()[0] if doc else ''
 		entries.append({'uri': uri, 'methods': _infer_methods(uri, fn), 'summary': summary})
 	_ok_json(response, entries)
-
-
-# Every one of these is a plain Python attribute on OP ("Common Flags" in TD's own docs) -
-# never a Par, so /par can never reach them. Keep this above schema overrides so enum generation
-# works at module import time.
-_KNOWN_OP_FLAGS = frozenset((
-	'activeViewer', 'allowCooking', 'bypass', 'cloneImmune', 'current', 'display',
-	'expose', 'lock', 'python', 'render', 'selected', 'showCustomOnly', 'showDocked',
-	'viewer',
-))
 
 
 _SCHEMA_OVERRIDES = {
@@ -3034,63 +2173,6 @@ def _route_sample(request, response, pars, **_):
 	_ok_json(response, result)
 
 
-# ---------------------------------------------------------------------------
-# Background jobs: multi-frame snapshots and CHOP recordings run across frames via run(),
-# never blocking TD's main thread. Poll /job?id=... ; results expire after _JOB_TTL seconds.
-# ---------------------------------------------------------------------------
-
-_JOBS = {}
-_JOB_TTL = 120.0
-_JOB_MAX_ACTIVE = 4
-
-
-def _new_job(kind, expected_frames=1):
-	now = time.time()
-	for jid, j in list(_JOBS.items()):	# evict expired results
-		if now - j['created'] > _JOB_TTL:
-			del _JOBS[jid]
-	active = [j for j in _JOBS.values() if j['status'] == 'running']
-	if len(active) >= _JOB_MAX_ACTIVE:
-		raise BridgeError(f'{len(active)} capture jobs are already running', code='capture_busy', status=429,
-			retryAfter=1.0, jobs=[j['id'] for j in active])
-	job_id = f'{kind}-{int(now * 1000) % 100000000}-{len(_JOBS)}'
-	fps = project.cookRate or 60
-	job = {'id': job_id, 'kind': kind, 'status': 'running', 'created': now, 'images': [], 'data': None,
-		'mime': None, 'error': None, 'expectedSeconds': round(expected_frames / fps, 3)}
-	_JOBS[job_id] = job
-	return job
-
-
-def _finish_job(job, data=None):
-	if job['status'] == 'running':
-		job['status'] = 'done'
-		job['data'] = data
-		job['finished'] = time.time()
-
-
-def _fail_job(job, exc):
-	if job['status'] == 'running':
-		job['status'] = 'failed'
-		job['error'] = f'{type(exc).__name__}: {exc}'
-
-
-def _job_status(job):
-	status = {'jobId': job['id'], 'kind': job['kind'], 'status': job['status']}
-	if job['status'] == 'running':
-		elapsed = time.time() - job['created']
-		status['waitSeconds'] = round(max(0.05, job['expectedSeconds'] - elapsed + 0.05), 3)
-	if job['images']:
-		status['frames'] = len(job['images'])
-		status['frameUrls'] = [f"/job?id={job['id']}&frame={i}" for i in range(len(job['images']))]
-	if job['error']:
-		status['error'] = job['error']
-	if job.get('warning'):
-		status['warning'] = job['warning']
-	if job['status'] == 'done' and job['data'] is not None:
-		status['result'] = job['data']
-	return status
-
-
 def _route_job(request, response, pars, **_):
 	"""Status/result of a background capture job: ?id=<jobId>. Snapshot frames: &frame=<i>
 	returns that image. Running jobs report waitSeconds before the next poll is useful."""
@@ -3164,26 +2246,6 @@ def _route_chop(request, response, pars, **_):
 		target.cook(force=True)
 	max_samples = int(_first_param(pars, 'samples', '100'))
 	_ok_json(response, _chop_data(target, max_samples))
-
-
-def _body_text(request):
-	"""Request body as str (TD may hand it over as bytes)."""
-	body = request.get('data', '') or ''
-	if isinstance(body, (bytes, bytearray)):
-		body = body.decode('utf-8')
-	return body
-
-
-def _body_json(request, required=True):
-	body = _body_text(request).strip()
-	if not body:
-		if required:
-			raise BridgeError('this call needs a JSON body', code='missing_body')
-		return None
-	try:
-		return json.loads(body)
-	except json.JSONDecodeError as e:
-		raise BridgeError(f'body is not valid JSON: {e}', code='invalid_json')
 
 
 def _dat_file_path(dat):
@@ -3678,33 +2740,6 @@ def _apply_custom_action(comp, a):
 # ---------------------------------------------------------------------------
 # /build: create + parameterize + wire + lay out many ops in one call
 # ---------------------------------------------------------------------------
-
-_PAR_HELP = None
-
-
-def _par_help():
-	"""TD's own TDParameterHelp.json ({family: {opType: {summary, label, parameters}}}), cached.
-	Gives every op type's parameters without creating a probe op."""
-	global _PAR_HELP
-	if _PAR_HELP is None:
-		try:
-			with open(_par_help_path(), encoding='utf-8') as f:
-				_PAR_HELP = json.load(f).get('help', {})
-		except (OSError, ValueError):
-			_PAR_HELP = {}
-	return _PAR_HELP
-
-
-def _all_op_types():
-	return [t for fam in _par_help().values() for t in fam]
-
-
-def _op_type_help(op_type):
-	for fam in _par_help().values():
-		if op_type in fam:
-			return fam[op_type]
-	return None
-
 
 def _topo_layers(names, edges):
 	"""Longest-path layering of a DAG given as names + (from, to) edges. Returns (order, column,
@@ -4609,16 +3644,8 @@ def _tidy_note_follow(a, candidates, targets):
 		return None
 	dx, dy = targets[near][0] - near.nodeX, targets[near][1] - near.nodeY
 	return (round(a.nodeX + dx), round(a.nodeY + dy), a.nodeWidth, a.nodeHeight)
-
-
-_LAYOUT_MODES = ('agent', 'auto', 'keep')
 # Structural writes that Layout Mode 'auto' follows with a tidy of the touched network.
 _AUTO_TIDY_ROUTES = {'/create', '/build', '/insert', '/duplicate', '/wire'}
-
-
-def _layout_mode(comp):
-	mode = _comp_par(comp, 'Layoutmode', 'agent')
-	return mode if mode in _LAYOUT_MODES else 'agent'
 
 
 def _require_layout_allowed(comp, pars, route):
@@ -4976,50 +4003,6 @@ def _route_pars(request, response, pars, **_):
 	_ok_json_sorted(response, result)
 
 
-def _route_opinfo(request, response, pars, **_):
-	"""Schema of an operator type (?opType=noiseTOP): summary and every parameter (name, label,
-	type) from TD's own help file, OP-reference pars, and -- from a short-lived probe op, skip with
-	probe=false -- wire input count and menu values (menus=true). summaries=true adds each par's
-	help text."""
-	opType = _first_param(pars, 'opType')
-	if not opType:
-		raise BridgeError("missing required 'opType' query parameter", code='missing_param', param='opType')
-	help_entry = _op_type_help(opType)
-	if help_entry is None and opType not in _all_op_types():
-		raise BridgeError(f"unknown operator type '{opType}'", code='invalid_op_type',
-			suggestions=_suggest(opType, _all_op_types()) or None)
-	result = {'opType': opType}
-	op_families = ('OP', 'COMP', 'TOP', 'CHOP', 'SOP', 'DAT', 'MAT', 'POP', 'Object', 'PanelCOMP')
-	if help_entry:
-		with_summaries = _bool_param(pars, 'summaries')
-		result['summary'] = help_entry.get('summary', '')
-		params = {}
-		for name, info in (help_entry.get('parameters') or {}).items():
-			entry = {'label': info.get('label'), 'type': info.get('parType')}
-			if with_summaries and info.get('summary'):
-				entry['summary'] = info['summary']
-			params[name] = entry
-		result['parameters'] = params
-		result['opRefParams'] = [{'name': n, 'label': p['label'], 'allowMultiple': False}
-			for n, p in params.items() if p['type'] in op_families]
-	if _bool_param(pars, 'probe', True):
-		# Wire inputs and live menu values aren't in the help file; read them from a probe op.
-		try:
-			dummy = op('/').create(opType, '_schema_probe')
-		except Exception as e:
-			raise BridgeError(f"cannot create operator of type '{opType}': {e}", code='invalid_op_type')
-		try:
-			result['wireInputCount'] = len(dummy.inputConnectors) if hasattr(dummy, 'inputConnectors') else 0
-			if 'opRefParams' not in result:
-				result['opRefParams'] = [{'name': p.name, 'label': p.label, 'allowMultiple': False}
-					for p in dummy.pars('*') if p.isOP]
-			if _bool_param(pars, 'menus'):
-				result['menus'] = {p.name: list(p.menuNames or []) for p in dummy.pars('*') if p.isMenu and p.style == 'Menu'}
-		finally:
-			dummy.destroy()
-	_ok_json_sorted(response, result)
-
-
 # Dispatch table - maps URI → handler function.
 _ROUTES = {
 	'/network':              _route_network,
@@ -5123,12 +4106,6 @@ def _package_dir(comp):
 	return os.path.dirname(f) if f else None
 
 
-def _comp_label(comp):
-	par = getattr(comp.par, 'Label', None)
-	# Default: project name without TD's save counter and extension ('haxlib.2563.toe' -> 'haxlib').
-	return (par.eval() if par is not None else '') or re.sub(r'(\.\d+)?\.toe$', '', project.name)
-
-
 def agent_prompt(port, label):
 	"""One-line prompt to paste into an agent: points it at this bridge and its /init guide."""
 	return (f"We're working on a live TouchDesigner project ('{label}') through the td-http-api bridge at "
@@ -5189,6 +4166,24 @@ def _child_or_create(comp, op_type, name, x, y):
 		node = comp.create(op_type, name)
 		node.nodeX, node.nodeY = x, y
 	return node
+
+
+def _ensure_module_dats(comp):
+	"""Give every src/bridge_*.py a file-synced Text DAT in the bridge COMP, which is what makes it
+	importable. After adding a module file, run this before anything imports it. Does nothing in a
+	packaged tox, where the modules are embedded."""
+	pkg = _package_dir(comp)
+	if pkg is None:
+		return
+	for path in sorted(glob.glob(os.path.join(project.folder, pkg, 'bridge_*.py'))):
+		name = os.path.splitext(os.path.basename(path))[0]
+		if comp.op(name) is not None:
+			continue
+		slot = len(comp.findChildren(name='bridge_*', type=textDAT, depth=1))
+		dat = _child_or_create(comp, textDAT, name, -500 + 150 * (slot % 2), 125 - 125 * (slot // 2))
+		dat.par.language = 'python'
+		dat.par.file = (f'{pkg}/' if pkg else '') + os.path.basename(path)
+		dat.par.syncfile = True
 
 
 def setup_component(comp, dev=None):
@@ -5273,6 +4268,8 @@ def setup_component(comp, dev=None):
 	p.menuNames = list(_LAYOUT_MODES)
 	p.menuLabels = ['Agent Tidies', 'Auto Tidy After Edits', 'Keep My Layout']
 	p.default = 'agent'
+
+	_ensure_module_dats(comp)
 
 	# The startup DATs call into this module by the route-code DAT's actual name.
 	cb = _callbacks_dat(comp)
@@ -5564,15 +4561,6 @@ def _pick_port_and_start_inner(comp):
 _LOOPBACK_NAMES = ('127.0.0.1', 'localhost', '::1')
 
 
-def _header(request, name):
-	"""Header value by case-insensitive name (TD exposes headers as request dict keys)."""
-	lower = name.lower()
-	for key, value in request.items():
-		if isinstance(key, str) and key.lower() == lower:
-			return value
-	return None
-
-
 def _host_part(value):
 	"""'127.0.0.1:3031' / '[::1]:3031' / 'localhost' -> bare lowercase host name."""
 	value = str(value).strip().lower()
@@ -5610,43 +4598,12 @@ _UNDO_ROUTES = {
 def _undo_name(request, uri, pars):
 	target = _first_param(pars, 'path') or _first_param(pars, 'paths') or _first_param(pars, 'parent') or ''
 	return f'Agent {uri} {target}'.strip()[:120]
-
-
 # ---------------------------------------------------------------------------
 # Follow mode: briefly flash the nodes an agent just changed (and optionally pan to them),
 # so the person watching TD can see what the agent is doing.
 # ---------------------------------------------------------------------------
 
-_TOUCHED = []			# ops a route explicitly reports as changed this call (see _touch)
 _FLASH_COLOR = (1.0, 0.62, 0.1)
-
-
-def _touch(*ops):
-	for o in ops:
-		if o is not None:
-			_TOUCHED.append(o)
-
-
-def _touched_ops(pars):
-	"""Ops changed by this call: whatever the route reported via _touch(), plus any op named in
-	the usual path/paths/target query params."""
-	found = list(_TOUCHED)
-	for key in ('path', 'paths', 'target'):
-		raw = _first_param(pars, key)
-		for p in str(raw or '').split(','):
-			o = op(p.strip()) if p.strip() else None
-			if o is not None and o.valid:
-				found.append(o)
-	unique = {}
-	for o in found:
-		if o.valid and o.path not in unique and o.path != '/':
-			unique[o.path] = o
-	return list(unique.values())[:30]
-
-
-def _comp_par(comp, name, default):
-	par = getattr(comp.par, name, None)
-	return par.eval() if par is not None else default
 
 
 _FLASH_KEY = '_tdapi_flash'	# op storage: (original colour, restore time) -- survives module reloads
@@ -5986,23 +4943,21 @@ def _dispatch(webServerDAT, request, response, uri, pars):
 # Cooldown seconds with 429 + retryAfter instead of letting an agent queue more heavy work on
 # TD's main thread. Status/identity routes are always answered.
 _COOLDOWN_EXEMPT = {'/health', '/server-info', '/logs', '/init', '/', '/mcp', '/ui', '/schema'}	# /mcp checks per tool call
-_cooldown_until = 0.0
 
 
 def _cooldown_remaining(uri):
 	if uri in _COOLDOWN_EXEMPT:
 		return 0.0
-	return max(0.0, _cooldown_until - time.time())
+	return max(0.0, bridge_state._cooldown_until - time.time())
 
 
 def _note_call_duration(comp, uri, seconds):
-	global _cooldown_until
 	threshold = getattr(comp.par, 'Slowthreshold', None)
 	cooldown = getattr(comp.par, 'Cooldown', None)
 	threshold = threshold.eval() if threshold is not None else 5.0
 	cooldown = cooldown.eval() if cooldown is not None else 1.0
 	if threshold > 0 and seconds > threshold and uri not in _COOLDOWN_EXEMPT:
-		_cooldown_until = time.time() + cooldown
+		bridge_state._cooldown_until = time.time() + cooldown
 
 
 def _skip_log(request, uri):
