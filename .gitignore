@@ -18,6 +18,8 @@ Plugins.json
 # Release output (attached to GitHub releases, not committed)
 build/
 
+# AI
+.claude/
 
 # Local roadmap / working notes (not published)
 TODO_http_bridge.md
