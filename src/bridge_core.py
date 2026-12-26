@@ -10,7 +10,7 @@ from bridge_state import _JOBS, _JOB_MAX_ACTIVE, _JOB_TTL, _TOUCHED
 
 # The bridge's release version: shown in /server-info, MCP serverInfo, the Version par, release file
 # names. scripts/release.py bumps it; edit it nowhere else.
-VERSION = '0.5.1'
+VERSION = '0.6.0'
 
 # ---------------------------------------------------------------------------
 # Finding and describing ops
