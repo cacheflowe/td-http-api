@@ -154,7 +154,7 @@ def mask(value, key=None):
 				return mask(json.loads(value))
 			except ValueError:
 				pass
-		value = re.sub(r'(File "[^"]*/td_http_api"), line \d+', r'\1, line <n>', value)	# /run tracebacks
+		value = re.sub(r'File "[^"]*/(td_http_api|bridge_\w+)", line \d+', 'File <bridge>, line <n>', value)	# /run tracebacks
 		return re.sub(r'\b(snapshot|chop)-\d+-\d+', r'\1-<job>', value)
 	return value
 

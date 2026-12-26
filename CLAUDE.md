@@ -13,12 +13,15 @@ gitignored file that may not exist in your checkout.
 
 | Path | What |
 |---|---|
-| `src/td_http_api.py` | The Callbacks DAT and most route code, being split into the modules below. It's large: find `_route_<name>` with a search and read only that part |
+| `src/td_http_api.py` | The Callbacks DAT, route table, dispatch, `/mcp`, `/schema` and component setup, being split into the modules below. It's large: find `_route_<name>` with a search and read only that part |
 | `src/bridge_state.py` | In-memory state (log, jobs, caches). Imports no other module, so it survives edits elsewhere |
 | `src/bridge_core.py` | Shared helpers: errors, params, finding ops, responses, jobs, and `VERSION` |
 | `src/bridge_network.py` | Reading the project: `/network`, `/errors`, `/bounds`, `/diff`, `/pars`, `/parsearch`, `/project`, `/select` |
 | `src/bridge_layout.py` | Where ops go: `/tidy`, `/layout`, `/move`, `/annotate`, auto-placing, the overlap guard |
 | `src/bridge_help.py` | `/help` and `/opinfo` |
+| `src/bridge_docs.py` | `/docs`, `/context`, `/examples` |
+| `src/bridge_media.py` | `/snapshot`, `/sample`, `/chop`, `/job` |
+| `src/bridge_edit.py` | Changing the project: `/create`, `/build`, `/insert`, `/wire`, `/par`, `/custompars`, `/dat`, `/flag`, `/delete`, `/run` |
 | `src/TdHttpApi.tox` | The dev tox (file paths still set). Re-saved on every project save (Save Tox With Project), or with `/save-external-tox?path=/project1/TdHttpApi` |
 | `src/TdHttpApi_dashboard.html` | The `/ui` dashboard (vanilla JS, no external resources) |
 | `src/TdHttpApi_README.md` | The user-facing README embedded in the tox |
