@@ -140,6 +140,8 @@ def send(port, method, path, body=None, timeout=20):
 def mask(value, key=None):
 	if key in VOLATILE and isinstance(value, (int, float, str)):
 		return f'<{type(value).__name__}>'
+	if key == 'jobs':	# recent job ids, which outlive a recording
+		return '<jobs>'
 	if key == 'traceback':	# file names and line numbers move when code does
 		return ['<traceback>', value[-1]] if value else value
 	if isinstance(value, dict):

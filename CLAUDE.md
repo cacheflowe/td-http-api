@@ -16,6 +16,8 @@ gitignored file that may not exist in your checkout.
 | `src/td_http_api.py` | The Callbacks DAT and most route code, being split into the modules below. It's large: find `_route_<name>` with a search and read only that part |
 | `src/bridge_state.py` | In-memory state (log, jobs, caches). Imports no other module, so it survives edits elsewhere |
 | `src/bridge_core.py` | Shared helpers: errors, params, finding ops, responses, jobs, and `VERSION` |
+| `src/bridge_network.py` | Reading the project: `/network`, `/errors`, `/bounds`, `/diff`, `/pars`, `/parsearch`, `/project`, `/select` |
+| `src/bridge_layout.py` | Where ops go: `/tidy`, `/layout`, `/move`, `/annotate`, auto-placing, the overlap guard |
 | `src/bridge_help.py` | `/help` and `/opinfo` |
 | `src/TdHttpApi.tox` | The dev tox (file paths still set). Re-saved on every project save (Save Tox With Project), or with `/save-external-tox?path=/project1/TdHttpApi` |
 | `src/TdHttpApi_dashboard.html` | The `/ui` dashboard (vanilla JS, no external resources) |
@@ -42,7 +44,8 @@ gitignored file that may not exist in your checkout.
   - Import a bridge module only at the top of a file, never inside a function (TD would resolve it from the
     caller, possibly to another bridge's copy), and never in a circle: state, then core, then features, then main.
   - New module: write `src/bridge_x.py`, call `op('/project1/TdHttpApi/td_http_api').module._ensure_module_dats(op('/project1/TdHttpApi'))`
-    through `/run` to give it a DAT, and only then import it.
+    through `/run` to give it a DAT, and only then import it. The DAT lands in the next slot of the
+    COMP's **Modules** box; grow the box to fit it.
   - Editing `bridge_state.py` resets the activity log and background jobs; other edits don't.
 - **Never push route code through `/dat`** on the synced callbacks DAT. Edit the file.
 - **`/run` scripts**: write them to `tmp/` with the Write tool (shell heredocs mangle backslashes), POST with
