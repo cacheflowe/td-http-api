@@ -6,6 +6,9 @@ heading and uses it for the GitHub release notes.
 
 ## Unreleased
 
+- **Fix: a TOP, CHOP or other non-COMP operator at the project root broke `/run`, `/create`, `/build`,
+  `/insert`, `/duplicate` and `/context`** with a 500 (`object has no attribute 'findChildren'`).
+
 ## v0.5.0 (2026-11-23)
 
 - **Lower token use, same capability.**

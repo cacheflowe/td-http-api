@@ -559,16 +559,17 @@ def _user_roots():
 	return [c for c in op('/').children if c.name not in ('sys', 'ui', 'local')]
 
 
+def _user_ops():
+	"""Every op outside TD's own roots. A root can be any family; only COMPs have findChildren()."""
+	return [o for r in _user_roots() for o in [r] + (list(r.findChildren()) if r.isCOMP else [])]
+
+
 def _op_ids():
-	ids = set()
-	for r in _user_roots():
-		ids.add(r.id)
-		ids.update(o.id for o in r.findChildren())
-	return ids
+	return {o.id for o in _user_ops()}
 
 
 def _new_ops_since(before):
-	return [o for r in _user_roots() for o in [r] + list(r.findChildren()) if o.id not in before]
+	return [o for o in _user_ops() if o.id not in before]
 
 
 def _tile_box(n):
@@ -1681,7 +1682,7 @@ def _context_dats(bridge):
 	found = []
 	for root_name in ('/project1',) + tuple(c.path for c in op('/').children if c.path not in ('/project1', '/sys', '/ui', '/local')):
 		root = op(root_name)
-		if root is None:
+		if root is None or not root.isCOMP:
 			continue
 		for d in root.findChildren(key=lambda o: o.isDAT and bool(_CONTEXT_DAT_NAME.match(o.name)
 				or _CONTEXT_DAT_TAGS & {t.lower() for t in o.tags})):
