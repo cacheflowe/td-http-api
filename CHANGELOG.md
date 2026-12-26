@@ -8,6 +8,8 @@ heading and uses it for the GitHub release notes.
 
 - **The route code is split into modules**: `td_http_api.py` (route table and server callbacks) plus twelve
   `bridge_*.py` DATs beside it in the COMP. Still one drop-in tox, with the same routes and responses. The activity log and capture jobs now survive edits to the route code.
+- **Fix: `/routes` and `/schema` listed `/help` and `/cache` as POST/PUT only**, though both are read with
+  GET. `/mcp` is now listed as POST only, which is all it accepts.
 
 ## v0.5.1 (2026-12-25)
 

@@ -7,6 +7,17 @@ from bridge_core import _KNOWN_OP_FLAGS, _bool_param, _first_param, _ok_json, _s
 from bridge_state import _ROUTES
 
 
+# Handlers whose bytecode misleads _infer_methods: they gate only part of what they do, or check the
+# method their own way.
+_FIXED_METHODS = {
+	'/delete': ['POST', 'DELETE'],
+	'/mcp': ['POST'],
+	'/smoketest': ['GET', 'POST', 'PUT'],	# POST for writeTest=true
+	'/help': ['GET', 'POST', 'PUT'],	# POST for reindex=true
+	'/cache': ['GET', 'POST', 'PUT'],	# POST for clear=true
+}
+
+
 def _infer_methods(uri, fn, _seen=None):
 	"""Best-effort HTTP method(s) for a route, derived from the handler's compiled bytecode rather
 	than a hand-maintained table that can drift (or inspect.getsource(), which isn't reliable here --
@@ -15,14 +26,12 @@ def _infer_methods(uri, fn, _seen=None):
 	gates on the shared _require_write_method() helper (POST/PUT); /par and /dat are
 	dual-mode (GET always works, POST/PUT optionally, checked inline against the literal 'POST'
 	rather than via that helper, which usually ends up folded into a tuple constant rather than a
-	bare top-level one -- hence the nested-tuple flattening below); /delete checks its own method
-	inline too (POST/DELETE). A route like /bypass that simply delegates to another route's handler
+	bare top-level one -- hence the nested-tuple flattening below). Routes this can't read
+	correctly are listed in _FIXED_METHODS. A route like /bypass that simply delegates to another route's handler
 	(_route_flag) has no write-gate of its own to find, so this recurses one level into any other
 	known handler referenced by name, with a visited-set guard against cycles."""
-	if uri == '/delete':
-		return ['POST', 'DELETE']
-	if uri == '/smoketest':
-		return ['GET', 'POST', 'PUT']
+	if uri in _FIXED_METHODS:
+		return list(_FIXED_METHODS[uri])
 	if '_require_write_method' in fn.__code__.co_names:
 		return ['POST', 'PUT']
 	flat_consts = set()

@@ -25,7 +25,8 @@ _MCP_PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26')
 _MCP_SKIP = {'/mcp', '/', '/network.mmd', '/examples.tsv', '/routes', '/schema', '/ui'}
 _MCP_DESTRUCTIVE = {'/delete', '/run', '/dat', '/custompars', '/build', '/layout'}
 # Dual-mode routes: these arguments mean "write", so the call goes out as POST.
-_MCP_WRITE_ARGS = {'/par': ('value', 'expr', 'reset', 'unbind'), '/dat': ('mode',), '/smoketest': ('writeTest',)}
+_MCP_WRITE_ARGS = {'/par': ('value', 'expr', 'reset', 'unbind'), '/dat': ('mode',), '/smoketest': ('writeTest',),
+	'/help': ('reindex',), '/cache': ('clear',)}
 
 _MCP_INSTRUCTIONS = """You are connected to a live TouchDesigner app '{label}' (project {project}) through the
 td-http-api bridge. Every td_* tool is one bridge route; arguments become its query parameters, and
