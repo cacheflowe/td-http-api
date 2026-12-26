@@ -6,6 +6,8 @@ Names that get reassigned (not just mutated) must be read and set as bridge_stat
 `from bridge_state import` copy would go stale. scripts/check_modules.py catches that."""
 import time
 
+_ROUTES = {}	# URI -> handler function, filled in by td_http_api.py when it loads
+
 # Request log: a ring buffer, readable via GET /logs.
 _REQUEST_LOG = []
 _REQUEST_LOG_MAX = 300

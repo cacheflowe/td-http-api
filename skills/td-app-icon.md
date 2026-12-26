@@ -11,7 +11,7 @@ Use this skill to create a small, readable SVG card for a TouchDesigner app or B
 
 - Use a landscape canvas matching the target Base COMP's node aspect ratio. The `td-http-api` card uses `viewBox="0 0 320 260"` (16:13), matching its 160 × 130 network node, and renders at 640 × 520.
 - Keep the hierarchy: replaceable logo in the upper area; product name with version immediately after it; separate `App:` and `Port:` rows near the bottom.
-- Use a near-black background, quiet dark row surfaces, warm white primary text, muted row labels, and one configurable accent color. The current palette is in `_VIEWER_COLORS` in `src/td_http_api.py`.
+- Use a near-black background, quiet dark row surfaces, warm white primary text, muted row labels, and one configurable accent color. The current palette is in `_VIEWER_COLORS` in `src/bridge_setup.py`.
 - Keep row labels and values on a shared baseline. Leave a visible gap between rows and comfortable outer padding, especially under the last row.
 - Keep the tool name and version distinct from the dynamic app label. If they happen to be identical, retain the `App:` field because it identifies the running instance.
 

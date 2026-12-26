@@ -6,8 +6,8 @@ heading and uses it for the GitHub release notes.
 
 ## Unreleased
 
-- **The route code is being split into modules**: `td_http_api.py` plus `bridge_*.py` DATs beside it in the COMP. Still
-  one drop-in tox. The activity log and capture jobs now survive edits to the route code.
+- **The route code is split into modules**: `td_http_api.py` (route table and server callbacks) plus twelve
+  `bridge_*.py` DATs beside it in the COMP. Still one drop-in tox, with the same routes and responses. The activity log and capture jobs now survive edits to the route code.
 
 ## v0.5.1 (2026-12-25)
 

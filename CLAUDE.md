@@ -13,7 +13,7 @@ gitignored file that may not exist in your checkout.
 
 | Path | What |
 |---|---|
-| `src/td_http_api.py` | The Callbacks DAT, route table, dispatch, `/mcp`, `/schema` and component setup, being split into the modules below. It's large: find `_route_<name>` with a search and read only that part |
+| `src/td_http_api.py` | The Callbacks DAT: the route table and the web server callbacks. Route code is in the modules below; search for `_route_<name>` and read only the module you need |
 | `src/bridge_state.py` | In-memory state (log, jobs, caches). Imports no other module, so it survives edits elsewhere |
 | `src/bridge_core.py` | Shared helpers: errors, params, finding ops, responses, jobs, and `VERSION` |
 | `src/bridge_network.py` | Reading the project: `/network`, `/errors`, `/bounds`, `/diff`, `/pars`, `/parsearch`, `/project`, `/select` |
@@ -22,6 +22,10 @@ gitignored file that may not exist in your checkout.
 | `src/bridge_docs.py` | `/docs`, `/context`, `/examples` |
 | `src/bridge_media.py` | `/snapshot`, `/sample`, `/chop`, `/job` |
 | `src/bridge_edit.py` | Changing the project: `/create`, `/build`, `/insert`, `/wire`, `/par`, `/custompars`, `/dat`, `/flag`, `/delete`, `/run` |
+| `src/bridge_schema.py` | `/routes`, `/schema` and their query specs, method detection |
+| `src/bridge_setup.py` | The COMP itself: custom pars, startup DATs, ports, viewer card, prompt; `/server-info`, `/init`, `/health`, `/smoketest`, `/cache`, `/ui`, saving and exporting |
+| `src/bridge_dispatch.py` | Running a request: browser gate, errors, undo, follow mode, cooldown, `/logs` |
+| `src/bridge_mcp.py` | `/mcp` |
 | `src/TdHttpApi.tox` | The dev tox (file paths still set). Re-saved on every project save (Save Tox With Project), or with `/save-external-tox?path=/project1/TdHttpApi` |
 | `src/TdHttpApi_dashboard.html` | The `/ui` dashboard (vanilla JS, no external resources) |
 | `src/TdHttpApi_README.md` | The user-facing README embedded in the tox |
@@ -37,16 +41,15 @@ gitignored file that may not exist in your checkout.
 - **Find the right port first.** Several TD apps can run a bridge at once (3031–3040). This dev project's
   bridge reports `"label": "td-http-api"` from `GET /server-info`. While haxlib is also open, haxlib usually
   has 3031 and this one 3032. Never test against another app's bridge.
-- **Edits to `src/td_http_api.py` go live immediately.** The callbacks DAT is file-synced, so the module
-  reloads on save, including the server you're talking through.
+- **Edits to `src/*.py` go live immediately.** Every module's DAT is file-synced, so it and whatever imports it
+  reload on save, including the server you're talking through.
   - Keep each edit syntactically valid.
   - Run `python scripts/check_modules.py`.
-  - Define functions before anything at module level uses them. `_ROUTES` is built mid-file; later
-    routes register with `_ROUTES[...] = ...`.
-  - Editing any `src/bridge_*.py` works the same way: whatever imports it reloads too.
+  - A new route: write `_route_x` in the module it belongs to, then add it to the table in `td_http_api.py`.
   - Import a bridge module only at the top of a file, never inside a function (TD would resolve it from the
-    caller, possibly to another bridge's copy), and never in a circle: state, then core, then features, then main.
-  - New module: write `src/bridge_x.py`, call `op('/project1/TdHttpApi/td_http_api').module._ensure_module_dats(op('/project1/TdHttpApi'))`
+    caller, possibly to another bridge's copy), and never in a circle: state, then core, then features, then main
+    (`check_modules.py` checks all of this).
+  - New module: write `src/bridge_x.py`, call `op('/project1/TdHttpApi/bridge_setup').module._ensure_module_dats(op('/project1/TdHttpApi'))`
     through `/run` to give it a DAT, and only then import it. The DAT lands in the next slot of the
     COMP's **Modules** box; grow the box to fit it.
   - Editing `bridge_state.py` resets the activity log and background jobs; other edits don't.
