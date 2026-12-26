@@ -58,6 +58,9 @@ gitignored file that may not exist in your checkout.
 ## Checks
 
 - `GET /smoketest` must pass.
+- `python scripts/check_modules.py`: undefined names, plus the import rules for DAT modules (its docstring lists them).
+- For a refactor that must not change behaviour: `python scripts/compare_routes.py record tmp/before.json`, make
+  the change, record `tmp/after.json`, then `diff` the two. It covers 48 of the 54 routes, in a sandbox COMP.
 - Dashboard JS: extract the `<script>` and run `node --check`. Screenshot with headless Chrome:
   `chrome --headless=new --window-size=1280,800 --virtual-time-budget=3000 --screenshot=out.png "http://127.0.0.1:<port>/ui#routes"`.
 - MCP: `curl -X POST -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' http://127.0.0.1:<port>/mcp`.
